@@ -2,15 +2,15 @@
 
 [One-line loader](Loader.lua) · [Current loadstring](PhantomWare-loadstring.lua) · [Original version](https://github.com/Kyle-T2804/PhantomWare/blob/273966d9251a630ffecc200fac2114267117aaa4/PhantomWare-loadstring.lua)
 
-## Private local loader
+## One-line loader
 
-Place the current file at `PhantomWare/PhantomWare-loadstring.lua` inside the folder accessible to `readfile`. The following line loads that copy.
+This line fetches the script from the public `main` branch when you run it. It needs no manual file download or GitHub token.
 
 ```lua
-assert(loadstring(readfile("PhantomWare/PhantomWare-loadstring.lua")))()
+assert(loadstring(game:HttpGet("https://raw.githubusercontent.com/Kyle-T2804/PhantomWare/main/PhantomWare-loadstring.lua?t="..os.time())))()
 ```
 
-The loader needs `readfile` and `loadstring`. It has no GitHub credentials and uses the version on disk. To update it, replace the local copy with the new file from this private repository. The two external libraries listed below still need internet access.
+The loader requires `game:HttpGet` and `loadstring`. The timestamp helps avoid cached responses. The script runs once per session, so start a fresh session to pick up changes if it is already running. The script may still write local settings and cache files.
 
 ## Weapon controls
 
@@ -41,6 +41,6 @@ The new controls use the existing configuration system. Loading an older full pr
 
 ## Dependencies and verification
 
-This private repository contains the wrapper. The script still loads the upstream [UI](https://github.com/codernikola/PhantomWare/blob/ecbbb1f932edf133d79d48833c11e433956d1319/src/PhantomForces/src/libs/UI.luau) and [drawing library](https://github.com/codernikola/PhantomWare/blob/ecbbb1f932edf133d79d48833c11e433956d1319/src/PhantomForces/src/libs/ImDrawing.luau) at a fixed revision. Both URLs must remain available. GitHub requires authentication for this private file. Keep access tokens out of the script.
+The loader follows changes to this repository's [script](PhantomWare-loadstring.lua). The script loads the upstream [UI](https://github.com/codernikola/PhantomWare/blob/ecbbb1f932edf133d79d48833c11e433956d1319/src/PhantomForces/src/libs/UI.luau) and [drawing library](https://github.com/codernikola/PhantomWare/blob/ecbbb1f932edf133d79d48833c11e433956d1319/src/PhantomForces/src/libs/ImDrawing.luau) at a fixed revision. Both URLs must remain available.
 
 The wrapper and inner source compiled with Luau 0.751. Offline tests covered control registration, profile loading, resets and weapon calculations with simulated game objects. In-game behavior and the live recoil coordinate mapping remain unverified.
