@@ -556,8 +556,8 @@ local LightingCache = {
 	}, Connections = {}
 }
 
-local ImDrawing = loadstring(game:HttpGet("https://raw.githubusercontent.com/codernikola/PhantomWare/refs/heads/main/src/PhantomForces/src/libs/ImDrawing.luau"))()
-local Library = loadstring(game:HttpGet("https://raw.githubusercontent.com/codernikola/PhantomWare/refs/heads/main/src/PhantomForces/src/libs/UI.luau"))()
+local ImDrawing = loadstring(game:HttpGet("https://raw.githubusercontent.com/codernikola/PhantomWare/ecbbb1f932edf133d79d48833c11e433956d1319/src/PhantomForces/src/libs/ImDrawing.luau"))()
+local Library = loadstring(game:HttpGet("https://raw.githubusercontent.com/codernikola/PhantomWare/ecbbb1f932edf133d79d48833c11e433956d1319/src/PhantomForces/src/libs/UI.luau"))()
 
 local RoundSystemClientInterface = Module.__get("RoundSystemClientInterface")
 local PlayerDataClientInterface = Module.__get("PlayerDataClientInterface")
@@ -860,6 +860,355 @@ local function GetLocalHumanoid()
 	return Character and Character._humanoid
 end
 
+-- Percentage controls retain a fraction of the original motion or duration.
+-- The two existing master sliders still apply to all modes.
+local Tuning = {}
+do
+	local M = Miscellaneous
+	local function remaining(value, percent)
+		if percent == 100 or type(value) ~= "number" then return value end
+		return value * percent * 0.01
+	end
+
+	function Tuning.fireRate(weapon, rpm)
+		if not M.WeaponMods_FireRateChanger then return rpm end
+		local amount = M.WeaponMods_FireRateChangerAmount
+		if weapon._aiming and M.WeaponMods_SeparateADSRate then
+			amount = M.WeaponMods_ADSRate
+		end
+		local cap = M.WeaponMods_RPMCap
+		return cap > 0 and math.min(rpm * amount, cap) or rpm * amount
+	end
+
+	function Tuning.auto(weapon)
+		return M.WeaponMods_AutomaticGun and
+			(if weapon._aiming then M.WeaponMods_AutoADS else M.WeaponMods_AutoHip)
+	end
+
+	function Tuning.instantBullet(weapon)
+		return M.WeaponMods_InstantBullet and
+			(if weapon and weapon._aiming then M.WeaponMods_InstantBulletADS else M.WeaponMods_InstantBulletHip)
+	end
+
+	function Tuning.instantReload(weapon)
+		return M.WeaponMods_InstantReload and
+			(if (weapon._magCount or 0) == 0 then M.WeaponMods_ReloadEmpty else M.WeaponMods_ReloadTactical)
+	end
+
+	function Tuning.equipTime(name, duration)
+		if not M.WeaponMods_InstantEquipUnequip or type(name) ~= "string" then return duration end
+		local key = string.lower(name)
+		-- "unequip" also contains "equip".
+		if string.find(key, "unequip", 1, true) then
+			return remaining(duration, M.WeaponMods_UnequipTime)
+		elseif string.find(key, "equip", 1, true) then
+			return remaining(duration, M.WeaponMods_EquipTime)
+		end
+		return duration
+	end
+
+	local aimTimes = {
+		aimspeed = "WeaponMods_AimInTime", unaimspeed = "WeaponMods_AimOutTime",
+		magnifyspeed = "WeaponMods_ZoomInTime", unmagnifyspeed = "WeaponMods_ZoomOutTime",
+	}
+	function Tuning.aimSpeed(stat, speed)
+		local key = aimTimes[stat]
+		if not key or not M.WeaponMods_InstantAim then return speed end
+		local time = M[key]
+		if time == 0 then return 100 end -- original Instant Aim value
+		if time == 100 or type(speed) ~= "number" or speed <= 0 then return speed end
+		return math.min(speed * 100 / time, math.max(speed, 100))
+	end
+
+	function Tuning.spread(weapon, stat, value)
+		if type(value) ~= "number" then return value end
+		local ads = stat == "aimchoke" or (stat ~= "hipchoke" and weapon._aiming)
+		local percent = M.WeaponMods_SpreadAdjustment
+		percent *= (ads and M.WeaponMods_SpreadADS or M.WeaponMods_SpreadHip) * 0.01
+		if stat == "variablechoke" then
+			percent *= M.WeaponMods_VariableChoke * 0.01
+		elseif stat ~= "spread" then
+			percent *= M.WeaponMods_Choke * 0.01
+		end
+		return remaining(value, percent)
+	end
+
+	function Tuning.sway(value, percent)
+		if percent == 100 then return value end
+		if typeof(value) == "CFrame" then
+			return CFrame.identity:Lerp(value, percent * 0.01)
+		elseif typeof(value) == "Vector3" or typeof(value) == "Vector2" or type(value) == "number" then
+			return value * (percent * 0.01)
+		end
+		return value
+	end
+
+	function Tuning.swayAmount(weapon, walking)
+		if walking then
+			if not M.WeaponMods_NoWalkSway then return 100 end
+			return weapon._aiming and M.WeaponMods_WalkSwayADS or M.WeaponMods_WalkSwayHip
+		end
+		if not M.WeaponMods_NoWeaponSway then return 100 end
+		return weapon._aiming and M.WeaponMods_WeaponSwayADS or M.WeaponMods_WeaponSwayHip
+	end
+
+	function Tuning.weaponStat(weapon, stat, value, isGun, isGrenade)
+		if stat == "walkspeed" and M.Movement_NoWeaponWeight and type(value) == "number" then
+			return math.max(value, M.WeaponMods_WalkFloor)
+		elseif stat == "unequiptime" or stat == "equiptime" then
+			return Tuning.equipTime(stat, value)
+		elseif isGrenade and stat == "uncookable" and M.WeaponMods_UncookableGrenade then
+			return true
+		elseif isGun then
+			if stat == "spread" or stat == "choke" or stat == "hipchoke" or stat == "aimchoke" or stat == "variablechoke" then
+				return Tuning.spread(weapon, stat, value)
+			elseif stat == "unaimspeed" or stat == "unmagnifyspeed" then
+				return Tuning.aimSpeed(stat, value)
+			end
+		end
+		return value
+	end
+
+	function Tuning.aimStat(stat, value)
+		if stat == "aimwalkspeedmult" and M.Movement_NoWeaponWeight and not M.Movement_NoWeaponWeightIgnoreADS and type(value) == "number" then
+			return math.max(value, M.WeaponMods_ADSWalkFloor * 0.01)
+		elseif stat == "swayamp" and M.WeaponMods_NoScopeSway then
+			return remaining(value, M.WeaponMods_ScopeSway)
+		end
+		return Tuning.aimSpeed(stat, value)
+	end
+
+	-- Scale spring coordinates, never mutating a shared weapon definition.
+	local function axes(offset, x, y, z, depth)
+		local kind = typeof(offset)
+		if kind == "Vector3" then
+			return Vector3.new(offset.X * x, offset.Y * y, offset.Z * z)
+		elseif kind == "Vector2" then
+			return Vector2.new(offset.X * x, offset.Y * y)
+		elseif kind == "CFrame" then
+			local a, b, c = offset:ToEulerAnglesXYZ()
+			local p = offset.Position
+			return CFrame.new(p.X * x, p.Y * y, p.Z * z) * CFrame.Angles(a * x, b * y, c * z)
+		elseif kind ~= "table" or depth >= 2 then
+			return offset
+		end
+
+		local copy
+		local tuple = type(offset[1]) == "number" and type(offset[2]) == "number" and offset[4] == nil
+		for key, part in next, offset do
+			local adjusted = part
+			if type(part) == "number" then
+				if key == "X" or key == "x" or (tuple and key == 1) then adjusted = part * x
+				elseif key == "Y" or key == "y" or (tuple and key == 2) then adjusted = part * y
+				elseif key == "Z" or key == "z" or (tuple and key == 3) then adjusted = part * z end
+			else
+				adjusted = axes(part, x, y, z, depth + 1)
+			end
+			if adjusted ~= part then
+				copy = copy or table.clone(offset)
+				copy[key] = adjusted
+			end
+		end
+		return copy or offset
+	end
+
+	function Tuning.impulse(original, spring, offset, scale, ...)
+		local master = M.WeaponMods_RecoilAdjustment
+		if master == 0 then return end
+		local x, y, z = M.WeaponMods_RecoilX, M.WeaponMods_RecoilY, M.WeaponMods_RecoilZ
+		local hip, ads = M.WeaponMods_RecoilHip, M.WeaponMods_RecoilADS
+		if hip ~= 100 or ads ~= 100 then
+			local weapon = GetActiveWeapon()
+			master *= (weapon and weapon._aiming and ads or hip) * 0.01
+		end
+		if master == 0 then return end
+		if x == y and y == z then
+			master *= x * 0.01
+			if master == 0 then return end
+		else
+			offset = axes(offset, x * 0.01, y * 0.01, z * 0.01, 0)
+		end
+		if master ~= 100 then scale = (scale or 1) * (master * 0.01) end
+		return original(spring, offset, scale, ...)
+	end
+end
+
+-- Build extra controls through the same library as the stock Weapon Mods group.
+-- Names, default values and UI limits live together so profile resets stay in sync.
+do
+	local defaults = {}
+	local function field(name, label, default, low, high, precision, suffix, dependency, visibleWhen)
+		local key = "WeaponMods_" .. name
+		Miscellaneous[key] = default
+		defaults[key] = default
+		return {
+			key = key, label = label, default = default, low = low or 0, high = high or 100,
+			precision = precision or 0, suffix = suffix or "%", dependency = dependency,
+			visibleWhen = visibleWhen ~= false,
+		}
+	end
+
+	local menus = {
+		WeaponMods_RecoilAdjustment = {heading = "Recoil by axis", master = "Overall recoil",
+			field("RecoilX", "X axis", 100),
+			field("RecoilY", "Y axis", 100),
+			field("RecoilZ", "Z axis", 100),
+			field("RecoilHip", "Hip fire", 100),
+			field("RecoilADS", "Aiming", 100),
+		},
+		WeaponMods_SpreadAdjustment = {heading = "Spread and choke", master = "Overall spread",
+			field("SpreadHip", "Hip fire", 100),
+			field("SpreadADS", "Aiming", 100),
+			field("Choke", "Pellet choke", 100),
+			field("VariableChoke", "Variable choke", 100),
+		},
+		WeaponMods_AutomaticGun = {heading = "Automatic fire",
+			field("AutoHip", "Hip fire", true),
+			field("AutoADS", "Aiming", true),
+		},
+		WeaponMods_FireRateChanger = {extend = true,
+			field("SeparateADSRate", "Separate aiming rate", false),
+			field("ADSRate", "Aiming multiplier", 1.3, 0.1, 1.5, 2, "x", "WeaponMods_SeparateADSRate"),
+			field("RPMCap", "RPM limit (0 = off)", 0, 0, 2000, 0, ""),
+		},
+		WeaponMods_InstantBullet = {heading = "Instant bullet",
+			field("InstantBulletHip", "Hip fire", true),
+			field("InstantBulletADS", "Aiming", true),
+		},
+		Movement_NoWeaponWeight = {extend = true,
+			field("WalkFloor", "Minimum walk speed", 14, 0, 14, 1, ""),
+			field("ADSWalkFloor", "Minimum aiming speed", 100, 0, 100, 0, "%", "Movement_NoWeaponWeightIgnoreADS", false),
+		},
+		WeaponMods_NoWeaponSway = {heading = "Weapon sway", rename = "Adjust Weapon Sway",
+			field("WeaponSwayHip", "Hip fire", 0),
+			field("WeaponSwayADS", "Aiming", 0),
+		},
+		WeaponMods_NoScopeSway = {heading = "Scope sway", rename = "Adjust Scope Sway",
+			field("ScopeSway", "Amplitude", 0),
+		},
+		WeaponMods_NoWalkSway = {heading = "Walking sway", rename = "Adjust Walk Sway",
+			field("WalkSwayHip", "Hip fire", 0),
+			field("WalkSwayADS", "Aiming", 0),
+		},
+		WeaponMods_InstantEquipUnequip = {heading = "Weapon swap time", rename = "Equip / Unequip Time",
+			field("EquipTime", "Equip time", 0),
+			field("UnequipTime", "Unequip time", 0),
+		},
+		WeaponMods_InstantReload = {heading = "Instant reload",
+			field("ReloadEmpty", "Empty magazine", true),
+			field("ReloadTactical", "Partly loaded magazine", true),
+		},
+		WeaponMods_InstantAim = {heading = "Aim time", rename = "Adjust Aim Time",
+			field("AimInTime", "Aim in", 0),
+			field("AimOutTime", "Aim out", 0),
+			field("ZoomInTime", "Zoom in", 0),
+			field("ZoomOutTime", "Zoom out", 0),
+		},
+		WeaponMods_UncookableGrenade = {heading = "Uncookable grenade",
+			field("ResetExpiredFuse", "Reset expired fuse", true),
+		},
+		WeaponMods_CustomGrenadeFuse = {extend = true,
+			field("ImpactMinDistance", "Arming distance", 3, 0, 30, 1, " studs", "WeaponMods_CustomGrenadeFuseOnImpact"),
+			field("ImpactDelay", "Delay after impact", 0, 0, 2, 2, " s", "WeaponMods_CustomGrenadeFuseOnImpact"),
+		},
+		WeaponMods_CustomMuzzleFlash = {extend = true,
+			field("FlashTint", "Color strength", 100),
+			field("FlashADSSize", "Aiming size multiplier", 1, 0.1, 2, 1, "x"),
+			field("HideFlashHip", "Hide in hip fire", false),
+			field("HideFlashADS", "Hide while aiming", false),
+		},
+	}
+
+	local function fillMenu(menu, spec, refreshWeight)
+		for _, item in ipairs(spec) do
+			local target = menu
+			if item.dependency then
+				target = menu:AddDependencyBox():SetupDependencies({{Library.Toggles[item.dependency], item.visibleWhen}})
+			end
+			local function changed(value)
+				Miscellaneous[item.key] = value
+				if spec == menus.Movement_NoWeaponWeight then refreshWeight() end
+			end
+			if type(item.default) == "boolean" then
+				target:AddToggle(item.key, {Text = item.label, Default = item.default, Callback = changed})
+			else
+				target:AddSlider(item.key, {
+					Text = item.label, Default = item.default, Min = item.low, Max = item.high,
+					Rounding = item.precision, Suffix = item.suffix, HideMax = true, Callback = changed,
+				})
+			end
+		end
+		menu:AddButton("Reset fine tuning", function()
+			for _, item in ipairs(spec) do
+				local option = Library.Toggles[item.key] or Library.Options[item.key]
+				option:SetValue(item.default)
+			end
+		end)
+	end
+
+	function Tuning.buildUI(state, features, ...)
+		local methods = Library.BaseGroupbox.__index
+		local addToggle, addSlider = methods.AddToggle, methods.AddSlider
+		local panels = {}
+		-- The upstream group is local to BuildUI. Capture its menu handles during
+		-- construction, then restore the library before registering our controls.
+		function methods:AddToggle(key, info)
+			local spec = menus[key]
+			if not spec then return addToggle(self, key, info) end
+			if spec.rename then info.Text = spec.rename end
+			local toggle = addToggle(self, key, info)
+			if spec.extend then
+				local makeMenu = toggle.AddSettingsMenu
+				function toggle:AddSettingsMenu(title)
+					self.AddSettingsMenu = nil
+					local menu = makeMenu(self, title)
+					panels[key] = menu
+					return menu
+				end
+			else
+				panels[key] = toggle:AddSettingsMenu(spec.heading)
+			end
+			return toggle
+		end
+		function methods:AddSlider(key, info)
+			local spec = menus[key]
+			if spec and spec.master then
+				panels[key] = self:AddLabel(spec.heading):AddSettingsMenu(spec.heading)
+				info.Text, info.Suffix, info.Compact = spec.master, "%", true
+			end
+			local slider = addSlider(self, key, info)
+			-- Last stock control in this group. Complete the menus before
+			-- BuildUI yields for its opening animation and deferred autoload.
+			if key == "WeaponMods_MuzzleFlashSize" then
+				methods.AddToggle, methods.AddSlider = addToggle, addSlider
+				for flag, section in next, menus do
+					fillMenu(assert(panels[flag], "Missing Weapon Mods menu " .. flag), section, features[17])
+				end
+			end
+			return slider
+		end
+
+		-- Old full profiles lack the extra flags. Avoid leaking values from
+		-- the previously selected profile into those configurations.
+		local apply = Library.ApplyConfiguration
+		function Library:ApplyConfiguration(data)
+			if type(data) == "table" and data.WeaponMods_RecoilAdjustment and data.WeaponMods_SpreadAdjustment then
+				local expanded = table.clone(data)
+				for key, default in next, defaults do
+					if expanded[key] == nil then
+						expanded[key] = {Type = type(default) == "boolean" and "Toggle" or "Slider", Value = default}
+					end
+				end
+				data = expanded
+			end
+			return apply(self, data)
+		end
+		local ok, problem = pcall(Library.BuildUI, Library, state, features, ...)
+		methods.AddToggle, methods.AddSlider = addToggle, addSlider
+		if not ok then error(problem, 0) end
+	end
+end
+
 local SpinX, SpinY, SpinZ = 0, 0, 0
 for _,ObjectModule in ipairs({FirearmObject, GrenadeObject, MeleeObject}) do
 	local IsFirearmObject = ObjectModule == FirearmObject
@@ -897,40 +1246,22 @@ for _,ObjectModule in ipairs({FirearmObject, GrenadeObject, MeleeObject}) do
 	end)
 
 	ns__hooktablefunction(ObjectModule, "getAnimLength", function(Original, self, Name, ...)
-		if Miscellaneous.WeaponMods_InstantEquipUnequip and string.find(string.lower(Name), "equip") then
-			return 0
-		end
-		return Original(self, Name, ...)
+		local duration = Original(self, Name, ...)
+		return Tuning.equipTime(Name, duration)
 	end)
 
 	ns__hooktablefunction(ObjectModule, "getWeaponStat", function(Original, self, Stat, ...)
-		if Stat == "walkspeed" and Miscellaneous.Movement_NoWeaponWeight then
-			return math.max(Original(self, Stat, ...), 14)
-		elseif (Stat == "unequiptime" or Stat == "equiptime") and Miscellaneous.WeaponMods_InstantEquipUnequip then
-			return 0
-		elseif IsGrenadeObject and Stat == "uncookable" and Miscellaneous.WeaponMods_UncookableGrenade then
-			return true
-		elseif IsFirearmObject then
-			if (Stat == "unaimspeed" or Stat == "unmagnifyspeed") and Miscellaneous.WeaponMods_InstantAim then
-				return 100
-			elseif Stat == "variablechoke" or Stat == "spread" or Stat == "choke" or Stat == "aimchoke" or Stat == "hipchoke" then
-				local Value = Miscellaneous.WeaponMods_SpreadAdjustment * 0.01
-				if Value == 0 then
-					return 0
-				elseif Value < 1 then
-					return (Original(self, Stat, ...) or 0) * Value
-				end
-			end
-		end
-		return Original(self, Stat, ...)
+		local value = Original(self, Stat, ...)
+		return Tuning.weaponStat(self, Stat, value, IsFirearmObject, IsGrenadeObject)
 	end)
 
 	if IsFirearmObject then
 		ns__hooktablefunction(ObjectModule, "getFirerate", function(Original, self, ...)
-			return Original(self, ...) * (Miscellaneous.WeaponMods_FireRateChanger and Miscellaneous.WeaponMods_FireRateChangerAmount or 1)
+			if not Miscellaneous.WeaponMods_FireRateChanger then return Original(self, ...) end
+			return Tuning.fireRate(self, Original(self, ...))
 		end)
 
-		for _,Name in ipairs({"shoot", "fireRound"}) do
+		for _, Name in ipairs({"shoot", "fireRound"}) do
 			ns__hooktablefunction(ObjectModule, Name, function(Original, self, ...)
 				if Aiming.RageBot_Enabled and Aiming.RageBot_BlockShooting then
 					self._auto, self._burst = false, 0
@@ -940,76 +1271,50 @@ for _,ObjectModule in ipairs({FirearmObject, GrenadeObject, MeleeObject}) do
 			end)
 		end
 
-		ns__hooktablefunction(ObjectModule, "computeWalkSway", function(Original, self, ...)
-			return Miscellaneous.WeaponMods_NoWalkSway and Original(self, 0, 0) or Original(self, ...)
-		end)
-
-		ns__hooktablefunction(ObjectModule, "computeGunSway", function(Original, self, ...)
-			return Miscellaneous.WeaponMods_NoWeaponSway and CFrame.identity or Original(self, ...)
-		end)
-
 		ns__hooktablefunction(ObjectModule, "getFiremode", function(Original, self, ...)
-			return Miscellaneous.WeaponMods_AutomaticGun or Original(self, ...)
+			if Tuning.auto(self) then return true end
+			return Original(self, ...)
 		end)
 
 		ns__hooktablefunction(ObjectModule, "getActiveAimStat", function(Original, self, Stat, ...)
-			if Stat == "aimwalkspeedmult" and Miscellaneous.Movement_NoWeaponWeight and not Miscellaneous.Movement_NoWeaponWeightIgnoreADS then
-				return math.max(Original(self, Stat, ...), 1)
-			elseif (Stat == "aimspeed" or Stat == "unaimspeed" or Stat == "magnifyspeed") and Miscellaneous.WeaponMods_InstantAim then
-				return 100
-			elseif Stat == "swayamp" and Miscellaneous.WeaponMods_NoScopeSway then
-				return 0
-			end
-			return Original(self, Stat, ...)
+			local value = Original(self, Stat, ...)
+			return Tuning.aimStat(Stat, value)
 		end)
 
-		ns__hooktablefunction(ObjectModule, "reload", function(Original, self)
+		ns__hooktablefunction(ObjectModule, "reload", function(Original, self, ...)
 			if self:isEquipping() or self:isUnequipping() or self:isChambering() then
 				return
 			end
 
-			if Miscellaneous.WeaponMods_InstantReload then
+			if Tuning.instantReload(self) then
 				self:applyReloadCount(self._weaponData.magsize)
 				return self:fireInput("reloadFinish", GetTime())
 			end
 
-			return Original(self)
-		end)
-	elseif IsGrenadeObject then
-		ns__hooktablefunction(ObjectModule, "modelSway", function(Original, self, ...)
-			if Miscellaneous.WeaponMods_NoWeaponSway then
-				return CFrame.identity
-			end
-			return Original(self, ...)
-		end)
-	else
-		ns__hooktablefunction(ObjectModule, "meleeSway", function(Original, self, ...)
-			if Miscellaneous.WeaponMods_NoWeaponSway then
-				return CFrame.identity
-			end
 			return Original(self, ...)
 		end)
 	end
 
-	if not IsFirearmObject then
-		ns__hooktablefunction(ObjectModule, "walkSway", function(Original, self, ...)
-			if Miscellaneous.WeaponMods_NoWalkSway then
-				return CFrame.identity
-			end
-			return Original(self, ...)
-		end)
-	end
+	local swayName = IsFirearmObject and "computeGunSway" or (IsGrenadeObject and "modelSway" or "meleeSway")
+	ns__hooktablefunction(ObjectModule, swayName, function(Original, self, ...)
+		local percent = Tuning.swayAmount(self, false)
+		if percent == 0 then return CFrame.identity end
+		if percent == 100 then return Original(self, ...) end
+		return Tuning.sway(Original(self, ...), percent)
+	end)
+
+	ns__hooktablefunction(ObjectModule, IsFirearmObject and "computeWalkSway" or "walkSway", function(Original, self, ...)
+		local percent = Tuning.swayAmount(self, true)
+		if percent == 0 then
+			if IsFirearmObject then return Original(self, 0, 0) end
+			return CFrame.identity
+		end
+		if percent == 100 then return Original(self, ...) end
+		return Tuning.sway(Original(self, ...), percent)
+	end)
 end
 
-ns__hooktablefunction(Module.__get("RecoilSprings"), "applyImpulse", function(Original, self, Offset, Scale)
-	local Value = Miscellaneous.WeaponMods_RecoilAdjustment * 0.01
-	if Value == 0 then
-		return
-	elseif Value < 1 then
-		return Original(self, Offset, (Scale or 1) * Value)
-	end
-	return Original(self, Offset, Scale)
-end)
+ns__hooktablefunction(Module.__get("RecoilSprings"), "applyImpulse", Tuning.impulse)
 
 ns__hooktablefunction(Module.__get("CharacterObject"), "preSimulationStep", function(Original, self, DeltaTime)
 	Original(self, DeltaTime)
@@ -2469,7 +2774,7 @@ end
 function GrenadeModule:GetFuse(Position, Velocity, Fuse)
 	if Miscellaneous.WeaponMods_CustomGrenadeFuse then
 		Fuse = Miscellaneous.WeaponMods_CustomGrenadeFuseOnImpact and GetActiveWeapon()._weaponData.fusetime or Miscellaneous.WeaponMods_CustomGrenadeFuseAmount
-	elseif Miscellaneous.WeaponMods_UncookableGrenade and Fuse <= 0 then
+	elseif Miscellaneous.WeaponMods_UncookableGrenade and Miscellaneous.WeaponMods_ResetExpiredFuse and Fuse <= 0 then
 		Fuse = GetActiveWeapon()._weaponData.fusetime
 	end
 
@@ -2490,8 +2795,9 @@ function GrenadeModule:GetFuse(Position, Velocity, Fuse)
 				Hit = workspace:Raycast(LastPosition, Direction, GrenadeImpactParams)
 			end
 
-			if Hit and Traveled + Hit.Distance >= 3 then
-				return Elapsed - RaycastStep + (Magnitude > 0 and RaycastStep * Hit.Distance / Magnitude or 0)
+			if Hit and Traveled + Hit.Distance >= Miscellaneous.WeaponMods_ImpactMinDistance then
+				local impactTime = Elapsed - RaycastStep + (Magnitude > 0 and RaycastStep * Hit.Distance / Magnitude or 0)
+				return impactTime + Miscellaneous.WeaponMods_ImpactDelay
 			end
 
 			Traveled += Magnitude
@@ -3550,7 +3856,8 @@ ns__hooktablefunction(Module.__get("BulletObject"), "new", function(Original, Da
 	end
 
 	BulletTicket += 1
-	TicketCache[Ticket] = {Ticket = BulletTicket, Players = {}, FirstHits = Miscellaneous.WeaponMods_InstantBullet and Extra.firstHits}
+	local instant = Tuning.instantBullet(Extra.firearmObject)
+	TicketCache[Ticket] = {Ticket = BulletTicket, Players = {}, FirstHits = instant and Extra.firstHits}
 
 	local LocalBulletTracers = Visuals.Combat_LocalBulletTracers
 	local ShowBulletBeam = Visuals.Combat_LocalBulletTracerShowBeam
@@ -3572,7 +3879,7 @@ ns__hooktablefunction(Module.__get("BulletObject"), "new", function(Original, Da
 		end
 	end
 
-	if Miscellaneous.WeaponMods_InstantBullet then
+	if instant then
 		local Steps = math.max(1, math.ceil(Data.life * 60))
 		local Delta = Data.life / Steps
 		for _ = 1, Steps do
@@ -3606,41 +3913,47 @@ Module.__get("CharacterEvents").onSpawned:connect(function()
 end)
 
 local MuzzleFlashColorCache = setmetatable({}, {__mode = "k"})
-Effects.muzzleflash = function(Barrel, Hide, Scale)
-	for Model, Cache in next, MuzzleFlashColorCache do
-		if Model.PrimaryPart.Position.Y == 1e9 then
-			for Item, Color in next, Cache do
-				Item.Color = Color
-			end
-			MuzzleFlashColorCache[Model] = nil
+do
+	local function tint(original, color, amount)
+		if amount == 0 then return original end
+		if typeof(original) == "Color3" then return original:Lerp(color, amount) end
+		if amount == 1 then return ColorSequence.new(color) end
+		local points = {}
+		for i, point in ipairs(original.Keypoints) do
+			points[i] = ColorSequenceKeypoint.new(point.Time, point.Value:Lerp(color, amount))
 		end
+		return ColorSequence.new(points)
 	end
 
-	if not Miscellaneous.WeaponMods_CustomMuzzleFlash then
-		return MuzzleFlash(Barrel, Hide, Scale or 1)
-	end
-
-	local Weapon = Barrel and GetActiveWeapon()
-	if not Weapon or Weapon._barrelPart ~= Barrel then
-		return MuzzleFlash(Barrel, Hide, Scale or 1)
-	end
-	MuzzleFlash(Barrel, Hide, (Scale or 1) * Miscellaneous.WeaponMods_MuzzleFlashSize)
-
-	local Origin, Color = Barrel.Position, Miscellaneous.WeaponMods_MuzzleFlashColor
-	for _,Child in MiscFolder:GetChildren() do
-		if Child.Name == "MuzzleFlash" and (Child:GetPivot().Position - Origin).Magnitude < 1.5 then
-			local Cache = MuzzleFlashColorCache[Child]
-			if not Cache then
-				Cache = {}
-				MuzzleFlashColorCache[Child] = Cache
+	Effects.muzzleflash = function(Barrel, Hide, Scale)
+		for Model, Cache in next, MuzzleFlashColorCache do
+			local primary = Model.PrimaryPart
+			if not Model.Parent or not primary or primary.Position.Y == 1e9 then
+				for Item, Color in next, Cache do
+					if Item.Parent then Item.Color = Color end
+				end
+				MuzzleFlashColorCache[Model] = nil
 			end
+		end
 
-			for _,Item in Child:QueryDescendants("BasePart, ParticleEmitter") do
-				Cache[Item] = Cache[Item] or Item.Color
-				if Item:IsA("ParticleEmitter") then
-					Item.Color = ColorSequence.new(Color)
-				else
-					Item.Color = Color
+		local M = Miscellaneous
+		local Weapon = M.WeaponMods_CustomMuzzleFlash and Barrel and GetActiveWeapon()
+		if not Weapon or Weapon._barrelPart ~= Barrel then
+			return MuzzleFlash(Barrel, Hide, Scale or 1)
+		end
+		local aiming = Weapon._aiming
+		if (aiming and M.WeaponMods_HideFlashADS) or (not aiming and M.WeaponMods_HideFlashHip) then return end
+		local size = M.WeaponMods_MuzzleFlashSize * (aiming and M.WeaponMods_FlashADSSize or 1)
+		MuzzleFlash(Barrel, Hide, (Scale or 1) * size)
+
+		local amount = M.WeaponMods_FlashTint * 0.01
+		for _, Child in MiscFolder:GetChildren() do
+			if Child.Name == "MuzzleFlash" and (Child:GetPivot().Position - Barrel.Position).Magnitude < 1.5 then
+				local Cache = MuzzleFlashColorCache[Child] or {}
+				MuzzleFlashColorCache[Child] = Cache
+				for _, Item in Child:QueryDescendants("BasePart, ParticleEmitter") do
+					Cache[Item] = Cache[Item] or Item.Color
+					Item.Color = tint(Cache[Item], M.WeaponMods_MuzzleFlashColor, amount)
 				end
 			end
 		end
@@ -4217,7 +4530,7 @@ local BloomEffect = ns__cloneref(Instance.new("BloomEffect"))
 BloomEffect.Enabled = false
 BloomEffect.Parent = Lighting
 
-Library:BuildUI({Aiming, Visuals, Miscellaneous}, {LightingCache, OnDeadBody,
+Tuning.buildUI({Aiming, Visuals, Miscellaneous}, {LightingCache, OnDeadBody,
 	function(Value)
 		if not Value then
 			for _,Setting in {"Ambient", "OutdoorAmbient", "ExposureCompensation", "EnvironmentDiffuseScale", "EnvironmentSpecularScale", "ShadowSoftness"} do
