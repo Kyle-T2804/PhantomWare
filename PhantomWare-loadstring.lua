@@ -920,19 +920,6 @@ do
 		return math.min(speed * 100 / time, math.max(speed, 100))
 	end
 
-	function Tuning.spread(weapon, stat, value)
-		if type(value) ~= "number" then return value end
-		local ads = stat == "aimchoke" or (stat ~= "hipchoke" and weapon._aiming)
-		local percent = M.WeaponMods_SpreadAdjustment
-		percent *= (ads and M.WeaponMods_SpreadADS or M.WeaponMods_SpreadHip) * 0.01
-		if stat == "variablechoke" then
-			percent *= M.WeaponMods_VariableChoke * 0.01
-		elseif stat ~= "spread" then
-			percent *= M.WeaponMods_Choke * 0.01
-		end
-		return remaining(value, percent)
-	end
-
 	function Tuning.sway(value, percent)
 		if percent == 100 then return value end
 		if typeof(value) == "CFrame" then
@@ -960,7 +947,7 @@ do
 		elseif isGrenade and stat == "uncookable" and M.WeaponMods_UncookableGrenade then
 			return true
 		elseif isGun then
-			if stat == "spread" or stat == "choke" or stat == "hipchoke" or stat == "aimchoke" or stat == "variablechoke" then
+			if Tuning.spreadKeys[stat] then
 				return Tuning.spread(weapon, stat, value)
 			elseif stat == "unaimspeed" or stat == "unmagnifyspeed" then
 				return Tuning.aimSpeed(stat, value)
@@ -969,67 +956,306 @@ do
 		return value
 	end
 
-	function Tuning.aimStat(stat, value)
-		if stat == "aimwalkspeedmult" and M.Movement_NoWeaponWeight and not M.Movement_NoWeaponWeightIgnoreADS and type(value) == "number" then
+	function Tuning.aimStat(stat, value, weapon)
+		if Tuning.spreadKeys[stat] then
+			return Tuning.spread(weapon, stat, value, true)
+		elseif stat == "aimwalkspeedmult" and M.Movement_NoWeaponWeight and not M.Movement_NoWeaponWeightIgnoreADS and type(value) == "number" then
 			return math.max(value, M.WeaponMods_ADSWalkFloor * 0.01)
 		elseif stat == "swayamp" and M.WeaponMods_NoScopeSway then
 			return remaining(value, M.WeaponMods_ScopeSway)
 		end
 		return Tuning.aimSpeed(stat, value)
 	end
+end
 
-	-- Scale spring coordinates, never mutating a shared weapon definition.
-	local function axes(offset, x, y, z, depth)
-		local kind = typeof(offset)
-		if kind == "Vector3" then
-			return Vector3.new(offset.X * x, offset.Y * y, offset.Z * z)
+-- Track only which typed inputs reached a control, separately for each weapon.
+-- These are local observations, not a claim about the resulting hit pattern.
+do
+	local M = Miscellaneous
+	local observations = setmetatable({}, {__mode = "k"})
+	local empty = {}
+	local function record(weapon, key, kind)
+		if not weapon then return end
+		local seen = observations[weapon]
+		if not seen then
+			seen = {}
+			observations[weapon] = seen
+		end
+		seen[key] = kind or true
+	end
+	function Tuning.inputs(weapon)
+		return observations[weapon] or empty
+	end
+
+	-- Stat families have different units. Only spread and cone widths are scaled.
+	Tuning.spreadKeys = {
+		spread = "Spread", hipspread = "Spread", hipfirespread = "Spread", aimspread = "Spread",
+		choke = "Choke", hipchoke = "Choke", aimchoke = "Choke", variablechoke = "VariableChoke",
+	}
+	local function spreadFactor(aiming, family)
+		local mode = aiming and M.WeaponMods_SpreadADS or M.WeaponMods_SpreadHip
+		local multiplier = M.WeaponMods_SpreadAdjustment * mode / 10000
+		if family == "Choke" then return multiplier * M.WeaponMods_Choke / 100 end
+		if family == "VariableChoke" then return multiplier * M.WeaponMods_VariableChoke / 100 end
+		return multiplier
+	end
+	Tuning.spreadFactor = spreadFactor
+
+	local function scaleWidth(value, factor)
+		local kind = typeof(value)
+		if kind == "number" or kind == "Vector3" then
+			return factor == 1 and value or value * factor, true
 		elseif kind == "Vector2" then
-			return Vector2.new(offset.X * x, offset.Y * y)
+			return factor == 1 and value or Vector2.new(value.X * factor, value.Y * factor), true
+		elseif kind == "NumberRange" then
+			return factor == 1 and value or NumberRange.new(value.Min * factor, value.Max * factor), true
+		elseif kind == "table" then
+			for _, pair in ipairs({{"min", "max"}, {"Min", "Max"}, {"x", "y"}, {"X", "Y"}, {1, 2}}) do
+				local a, b = pair[1], pair[2]
+				if type(rawget(value, a)) == "number" and type(rawget(value, b)) == "number" then
+					if factor == 1 then return value, true end
+					local copy = table.clone(value)
+					copy[a], copy[b] = value[a] * factor, value[b] * factor
+					local z = a == 1 and 3 or a == "X" and "Z" or a == "x" and "z"
+					if z and type(rawget(value, z)) == "number" then copy[z] = value[z] * factor end
+					return copy, true
+				end
+			end
+		end
+		return value, false
+	end
+
+	function Tuning.spread(weapon, stat, value, fromAim)
+		local family = Tuning.spreadKeys[stat]
+		if not family or value == nil then return value end
+		local ads = fromAim or (weapon and weapon._aiming)
+		if stat == "aimspread" or stat == "aimchoke" then ads = true
+		elseif stat == "hipspread" or stat == "hipfirespread" or stat == "hipchoke" then ads = false end
+		local result, supported = scaleWidth(value, spreadFactor(ads, family))
+		if supported then
+			record(weapon, family, typeof(value))
+			record(weapon, ads and "ADS" or "Hip")
+			if family == "Spread" and weapon then
+				local seen = observations[weapon]
+				seen.spreadReads = (seen.spreadReads or 0) + 1
+			end
+		else
+			record(weapon, "OtherSpread")
+		end
+		return result
+	end
+
+	-- An aim lookup may obtain its raw value from getWeaponStat. Adjust it
+	-- once, at the outermost lookup, and preserve all extra return values.
+	local reading = setmetatable({}, {__mode = "k"})
+	function Tuning.readSpread(original, weapon, stat, fromAim, ...)
+		local thread = coroutine.running()
+		if reading[thread] then return original(weapon, stat, ...) end
+		reading[thread] = true
+		local results = table.pack(pcall(original, weapon, stat, ...))
+		reading[thread] = nil
+		if not results[1] then error(results[2], 0) end
+		results[2] = Tuning.spread(weapon, stat, results[2], fromAim)
+		return table.unpack(results, 2, results.n)
+	end
+
+	local groupKeys = {
+		rotation = "Recoil", rot = "Recoil", rotkick = "Recoil", rotational = "Recoil",
+		recoil = "Recoil", angular = "Recoil", weaponrotation = "Recoil", modelrotation = "Recoil",
+		kick = "Kick", transkick = "Kick", translation = "Kick", translate = "Kick",
+		trans = "Kick", position = "Kick", pos = "Kick", weaponkick = "Kick", modeltranslation = "Kick",
+		camera = "Camera", cam = "Camera", camkick = "Camera", camerakick = "Camera",
+		camerarecoil = "Camera", camrecoil = "Camera", camerarotation = "Camera",
+	}
+	local function groupFor(key)
+		if type(key) ~= "string" then return nil end
+		local name = string.lower(key):gsub("_", ""):gsub("spring$", "")
+		name = name:gsub("min$", ""):gsub("max$", ""):gsub("^aim", "")
+		return groupKeys[name]
+	end
+
+	local function multipliers(group, factor)
+		local base = (factor or 1) / 100
+		local x, y, z = M.WeaponMods_RecoilX * base, M.WeaponMods_RecoilY * base, M.WeaponMods_RecoilZ * base
+		if group == "Kick" then
+			return x * M.WeaponMods_KickX / 100, y * M.WeaponMods_KickY / 100, z * M.WeaponMods_KickZ / 100
+		elseif group == "Camera" then
+			return x * M.WeaponMods_CameraX / 100, y * M.WeaponMods_CameraY / 100, z * M.WeaponMods_CameraZ / 100
+		end
+		return x, y, z
+	end
+	Tuning.multipliers = multipliers
+
+	local function note(weapon, group, kind)
+		record(weapon, "Axes", kind)
+		record(weapon, group, kind)
+	end
+
+	local function scaleVector(value, x, y, z)
+		if typeof(value) == "Vector2" then return Vector2.new(value.X * x, value.Y * y) end
+		return Vector3.new(value.X * x, value.Y * y, value.Z * z)
+	end
+
+	-- Keep the original table and metadata intact. A CFrame carries both
+	-- translation (kick) and orientation. Camera transforms use one group.
+	local function axes(value, group, weapon, depth, factor)
+		local kind = typeof(value)
+		if kind == "Vector3" or kind == "Vector2" then
+			note(weapon, group, kind)
+			local x, y, z = multipliers(group, factor)
+			if x == 1 and y == 1 and z == 1 then return value, true end
+			return scaleVector(value, x, y, z), true
 		elseif kind == "CFrame" then
-			local a, b, c = offset:ToEulerAnglesXYZ()
-			local p = offset.Position
-			return CFrame.new(p.X * x, p.Y * y, p.Z * z) * CFrame.Angles(a * x, b * y, c * z)
-		elseif kind ~= "table" or depth >= 2 then
-			return offset
+			local positionGroup = group == "Recoil" and "Kick" or group
+			note(weapon, group, kind)
+			note(weapon, positionGroup, kind)
+			local x, y, z = multipliers(group, factor)
+			local px, py, pz = multipliers(positionGroup, factor)
+			if x == 1 and y == 1 and z == 1 and px == 1 and py == 1 and pz == 1 then return value, true end
+			local a, b, c = value:ToEulerAnglesXYZ()
+			local p = value.Position
+			return CFrame.new(p.X * px, p.Y * py, p.Z * pz) * CFrame.Angles(a * x, b * y, c * z), true
+		elseif kind ~= "table" or depth >= 3 then
+			return value, false
 		end
 
-		local copy
-		local tuple = type(offset[1]) == "number" and type(offset[2]) == "number" and offset[4] == nil
-		for key, part in next, offset do
-			local adjusted = part
+		local copy, found = nil, false
+		local tuple = type(rawget(value, 1)) == "number" and type(rawget(value, 2)) == "number" and rawget(value, 4) == nil
+		local x, y, z = multipliers(group, factor)
+		for key, part in next, value do
+			local adjusted, matched = part, false
 			if type(part) == "number" then
-				if key == "X" or key == "x" or (tuple and key == 1) then adjusted = part * x
-				elseif key == "Y" or key == "y" or (tuple and key == 2) then adjusted = part * y
-				elseif key == "Z" or key == "z" or (tuple and key == 3) then adjusted = part * z end
+				if key == "X" or key == "x" or (tuple and key == 1) then adjusted, matched = part * x, true
+				elseif key == "Y" or key == "y" or (tuple and key == 2) then adjusted, matched = part * y, true
+				elseif key == "Z" or key == "z" or (tuple and key == 3) then adjusted, matched = part * z, true end
+				if matched then note(weapon, group, "axes") end
 			else
-				adjusted = axes(part, x, y, z, depth + 1)
+				local branch = groupFor(key)
+				if branch or type(key) == "number" or key == "offset" or key == "impulse" or key == "vec" or key == "value" then
+					adjusted, matched = axes(part, branch or group, weapon, depth + 1, factor)
+				end
 			end
+			found = found or matched
 			if adjusted ~= part then
-				copy = copy or table.clone(offset)
+				copy = copy or table.clone(value)
 				copy[key] = adjusted
 			end
 		end
-		return copy or offset
+		return copy or value, found
+	end
+
+	-- Some impulses only supply a scalar. In that case handle a change to
+	-- an explicitly named spring vector, leaving previous motion alone.
+	local function getMember(t, k) return t[k] end
+	local function setMember(t, k, value) t[k] = value end
+	local function sample(t, k, property)
+		if not property then return rawget(t, k) end
+		local ok, value = pcall(getMember, t, k)
+		if ok then return value end
+	end
+	local function snapshot(container, channel, collected)
+		if type(container) ~= "table" or table.isfrozen(container) or collected[container] then return end
+		collected[container] = true
+		local mt = getmetatable(container)
+		local properties = type(mt) == "table" and type(mt.__newindex) == "function"
+		-- Velocity and acceleration can have aliases. Record each at most once.
+		for _, names in ipairs({{"v", "velocity", "Velocity"}, {"a", "acceleration", "Acceleration"}}) do
+			for _, key in ipairs(names) do
+				local property = properties and rawget(container, key) == nil
+				local before = sample(container, key, property)
+				local kind = typeof(before)
+				if kind == "Vector2" or kind == "Vector3" then
+					collected[#collected + 1] = {container, key, before, channel, property}
+					break
+				end
+			end
+		end
+	end
+	local function capture(spring, group)
+		local collected = {}
+		if type(spring) ~= "table" then return collected end
+		snapshot(spring, group, collected)
+		for key, part in next, spring do
+			local channel = type(part) == "table" and groupFor(key)
+			if channel then snapshot(part, channel, collected) end
+		end
+		return collected
+	end
+
+	local function applyChanges(collected, weapon)
+		for _, entry in ipairs(collected) do
+			local object, key, before, channel = entry[1], entry[2], entry[3], entry[4]
+			local after = sample(object, key, entry[5])
+			if typeof(after) == typeof(before) and before ~= after and not table.isfrozen(object) then
+				local x, y, z
+				if channel == "Spread" then
+					x = spreadFactor(weapon._aiming, channel)
+					y, z = x, x
+				else
+					x, y, z = multipliers(channel)
+				end
+				local delta = after - before
+				if delta.Magnitude <= 1e-7 then continue end
+				if x ~= 1 or y ~= 1 or z ~= 1 then
+					local ok = pcall(setMember, object, key, before + scaleVector(delta, x, y, z))
+					if not ok then continue end
+				end
+				if channel == "Spread" then
+					record(weapon, "Spread", "spring")
+					record(weapon, weapon._aiming and "ADS" or "Hip")
+				else
+					note(weapon, channel, "spring")
+				end
+			end
+		end
+	end
+
+	-- Use the existing shot callback for a local spread spring when present.
+	-- If this shot already read a width stat, never scale that motion twice.
+	function Tuning.fireRound(original, weapon, ...)
+		if type(weapon) ~= "table" then return original(weapon, ...) end
+		local spring = rawget(weapon, "_spreadSpring") or rawget(weapon, "spreadSpring")
+		if type(spring) ~= "table" then return original(weapon, ...) end
+		local pending = {}
+		snapshot(spring, "Spread", pending)
+		if #pending == 0 then return original(weapon, ...) end
+		local reads = Tuning.inputs(weapon).spreadReads
+		local results = table.pack(original(weapon, ...))
+		if reads == Tuning.inputs(weapon).spreadReads then applyChanges(pending, weapon) end
+		return table.unpack(results, 1, results.n)
 	end
 
 	function Tuning.impulse(original, spring, offset, scale, ...)
+		local weapon = GetActiveWeapon()
+		record(weapon, "Impulse")
 		local master = M.WeaponMods_RecoilAdjustment
+		local mode = weapon and weapon._aiming and M.WeaponMods_RecoilADS or M.WeaponMods_RecoilHip
+		master = master * mode / 100
 		if master == 0 then return end
-		local x, y, z = M.WeaponMods_RecoilX, M.WeaponMods_RecoilY, M.WeaponMods_RecoilZ
-		local hip, ads = M.WeaponMods_RecoilHip, M.WeaponMods_RecoilADS
-		if hip ~= 100 or ads ~= 100 then
-			local weapon = GetActiveWeapon()
-			master *= (weapon and weapon._aiming and ads or hip) * 0.01
+		local group = groupFor(offset) or (type(spring) == "table" and groupFor(rawget(spring, "channel"))) or "Recoil"
+		local changed, found = axes(offset, group, weapon, 0)
+		local scaleType = typeof(scale)
+		if not found and (scaleType == "Vector3" or scaleType == "Vector2" or scaleType == "CFrame" or scaleType == "table") then
+			scale, found = axes(scale, group, weapon, 0, master / 100)
+			if found then return original(spring, offset, scale, ...) end
 		end
-		if master == 0 then return end
-		if x == y and y == z then
-			master *= x * 0.01
-			if master == 0 then return end
-		else
-			offset = axes(offset, x * 0.01, y * 0.01, z * 0.01, 0)
+		local pending = not found and capture(spring, group)
+		if pending and #pending == 0 then
+			local x, y, z = multipliers(group)
+			if x == y and y == z then
+				-- A shared value is representable even for scalar-only input.
+				master *= x
+				if master == 0 then return end
+			end
 		end
-		if master ~= 100 then scale = (scale or 1) * (master * 0.01) end
-		return original(spring, offset, scale, ...)
+		if master ~= 100 and (scale == nil or scaleType == "number" or scaleType == "Vector3" or scaleType == "Vector2") then
+			scale = (scale or 1) * (master / 100)
+		end
+		if found then return original(spring, changed, scale, ...) end
+		if #pending == 0 then return original(spring, offset, scale, ...) end
+		local results = table.pack(original(spring, offset, scale, ...))
+		applyChanges(pending, weapon)
+		return table.unpack(results, 1, results.n)
 	end
 end
 
@@ -1049,14 +1275,24 @@ do
 	end
 
 	local menus = {
-		WeaponMods_RecoilAdjustment = {heading = "Recoil by axis", master = "Overall recoil",
-			field("RecoilX", "X axis", 100),
-			field("RecoilY", "Y axis", 100),
-			field("RecoilZ", "Z axis", 100),
+		WeaponMods_RecoilAdjustment = {heading = "Recoil by axis", master = "Overall recoil", group = "Recoil",
+			field("RecoilX", "X  /  shared", 100),
+			field("RecoilY", "Y  /  shared", 100),
+			field("RecoilZ", "Z  /  shared", 100),
 			field("RecoilHip", "Hip fire", 100),
-			field("RecoilADS", "Aiming", 100),
+			field("RecoilADS", "Aiming (ADS)", 100),
 		},
-		WeaponMods_SpreadAdjustment = {heading = "Spread and choke", master = "Overall spread",
+		Kick = {heading = "Weapon kick", group = "Kick",
+			field("KickX", "X  /  side", 100),
+			field("KickY", "Y  /  lift", 100),
+			field("KickZ", "Z  /  depth", 100),
+		},
+		Camera = {heading = "Camera recoil", group = "Camera",
+			field("CameraX", "X  /  pitch", 100),
+			field("CameraY", "Y  /  yaw", 100),
+			field("CameraZ", "Z  /  roll", 100),
+		},
+		WeaponMods_SpreadAdjustment = {heading = "Spread and choke", master = "Overall spread", group = "Spread",
 			field("SpreadHip", "Hip fire", 100),
 			field("SpreadADS", "Aiming", 100),
 			field("Choke", "Pellet choke", 100),
@@ -1119,7 +1355,75 @@ do
 		},
 	}
 
+	local rows, readouts = {}, {}
+	local function label(parent, text, size)
+		local row = parent:AddLabel(text)
+		row.TextLabel.TextSize = size or 13
+		return row
+	end
+	local function render(row, text, color)
+		if row.TextLabel.Text ~= text then row:SetText(text) end
+		if color then row.TextLabel.TextColor3 = color end
+	end
+	local neutral, active, caution = Color3.fromRGB(181, 184, 201), Color3.fromRGB(124, 222, 185), Color3.fromRGB(246, 194, 116)
+	local nextUpdate, ready = 0, false
+	local function triple(percent, x, y, z)
+		return string.format("%3d / %3d / %3d", math.round(percent*x), math.round(percent*y), math.round(percent*z))
+	end
+	function Tuning.updatePanels(force)
+		if not ready or (not force and os.clock() < nextUpdate) then return end
+		nextUpdate = os.clock() + 0.2
+		local M = Miscellaneous
+		local seen = Tuning.inputs(GetActiveWeapon())
+		for group, ui in next, readouts do
+			local spread = group == "Spread"
+			local off = (spread and M.WeaponMods_SpreadAdjustment or M.WeaponMods_RecoilAdjustment) == 0
+			local present = seen[group] or (group == "Recoil" and seen.Axes)
+			if spread then present = present or seen.Choke or seen.VariableChoke end
+			local status, color = "waiting", neutral
+			if off then status, color = "master 0%", caution
+			elseif present then status, color = "input seen", active
+			elseif group == "Recoil" and seen.Impulse then status, color = "scalar only", caution
+			elseif spread and seen.OtherSpread then status, color = "unsupported", caution
+			elseif seen.Impulse then status, color = "no input", caution end
+			render(rows[group], ui.title .. "  /  " .. status, color)
+			if spread then
+				local function received(flag) return flag and "seen" or "--" end
+				render(ui.detail, "Hip " .. received(seen.Hip) .. "   ADS " .. received(seen.ADS), neutral)
+				render(ui.footer, "Choke " .. received(seen.Choke) .. "   Var " .. received(seen.VariableChoke), neutral)
+				local function widths(ads)
+					return triple(100, Tuning.spreadFactor(ads, "Spread"), Tuning.spreadFactor(ads, "Choke"), Tuning.spreadFactor(ads, "VariableChoke"))
+				end
+				render(ui.hip, "HIP    " .. widths(false))
+				render(ui.ads, "ADS    " .. widths(true))
+			else
+				local x, y, z = Tuning.multipliers(group)
+				local factor = M.WeaponMods_RecoilAdjustment / 100
+				local detail = present and ("Input seen  /  " .. present) or "No separate input seen"
+				if group == "Recoil" and not present then detail = seen.Impulse and "No axis input seen" or "Waiting for recoil" end
+				render(ui.detail, detail, color)
+				render(ui.hip, "HIP    " .. triple(factor*M.WeaponMods_RecoilHip, x,y,z))
+				render(ui.ads, "ADS    " .. triple(factor*M.WeaponMods_RecoilADS, x,y,z))
+			end
+		end
+	end
+
+	local function reset(spec)
+		for _, item in ipairs(spec) do
+			local option = Library.Toggles[item.key] or Library.Options[item.key]
+			option:SetValue(item.default)
+		end
+	end
 	local function fillMenu(menu, spec, refreshWeight)
+		local group = spec.group
+		if group then
+			local ui = {title = group == "Kick" and "Weapon kick" or group}
+			readouts[group] = ui
+			label(menu, "0% off      100% original").TextLabel.TextColor3 = neutral
+			ui.detail = label(menu, "Waiting for input")
+			if group == "Spread" then ui.footer = label(menu, "Choke --   Var --") end
+			menu:AddDivider()
+		end
 		for _, item in ipairs(spec) do
 			local target = menu
 			if item.dependency then
@@ -1128,22 +1432,35 @@ do
 			local function changed(value)
 				Miscellaneous[item.key] = value
 				if spec == menus.Movement_NoWeaponWeight then refreshWeight() end
+				if group then nextUpdate = 0 end
 			end
 			if type(item.default) == "boolean" then
 				target:AddToggle(item.key, {Text = item.label, Default = item.default, Callback = changed})
 			else
 				target:AddSlider(item.key, {
 					Text = item.label, Default = item.default, Min = item.low, Max = item.high,
-					Rounding = item.precision, Suffix = item.suffix, HideMax = true, Callback = changed,
+					Rounding = item.precision, Suffix = item.suffix, HideMax = true, Compact = group ~= nil, Callback = changed,
 				})
 			end
 		end
-		menu:AddButton("Reset fine tuning", function()
-			for _, item in ipairs(spec) do
-				local option = Library.Toggles[item.key] or Library.Options[item.key]
-				option:SetValue(item.default)
+		if group then
+			local ui = readouts[group]
+			menu:AddDivider()
+			label(menu, group == "Spread" and "Set %   Width / Choke / Var" or "Set %    X   /   Y   /   Z").TextLabel.TextColor3 = neutral
+			ui.hip, ui.ads = label(menu, "HIP"), label(menu, "ADS")
+			if group == "Kick" or group == "Camera" then
+				label(menu, "Includes shared recoil %").TextLabel.TextColor3 = neutral
 			end
-		end)
+		end
+		menu:AddButton("Reset fine tuning", function() reset(spec) end)
+		if spec.master then
+			menu:AddButton(group == "Recoil" and "Restore all recoil" or "Restore all spread", function()
+				reset(spec)
+				if group == "Recoil" then reset(menus.Kick) reset(menus.Camera) end
+				Library.Options["WeaponMods_" .. group .. "Adjustment"]:SetValue(100)
+				nextUpdate = 0
+			end)
+		end
 	end
 
 	function Tuning.buildUI(state, features, ...)
@@ -1172,11 +1489,28 @@ do
 		end
 		function methods:AddSlider(key, info)
 			local spec = menus[key]
+			local function addPanel(flag)
+				local section = menus[flag]
+				local row = label(self, section.heading, 13)
+				rows[section.group] = row
+				panels[flag] = row:AddSettingsMenu(section.heading)
+			end
 			if spec and spec.master then
-				panels[key] = self:AddLabel(spec.heading):AddSettingsMenu(spec.heading)
+				if spec.group == "Recoil" then
+					self:AddDivider()
+					label(self, "Amount left   /   100% stock").TextLabel.TextColor3 = neutral
+				end
+				addPanel(key)
 				info.Text, info.Suffix, info.Compact = spec.master, "%", true
+				local callback = info.Callback
+				info.Callback = function(value) callback(value) nextUpdate = 0 end
 			end
 			local slider = addSlider(self, key, info)
+			if key == "WeaponMods_RecoilAdjustment" then
+				addPanel("Kick")
+				addPanel("Camera")
+				self:AddDivider()
+			end
 			-- Last stock control in this group. Complete the menus before
 			-- BuildUI yields for its opening animation and deferred autoload.
 			if key == "WeaponMods_MuzzleFlashSize" then
@@ -1184,6 +1518,8 @@ do
 				for flag, section in next, menus do
 					fillMenu(assert(panels[flag], "Missing Weapon Mods menu " .. flag), section, features[17])
 				end
+				ready = true
+				Tuning.updatePanels(true)
 			end
 			return slider
 		end
@@ -1251,6 +1587,9 @@ for _,ObjectModule in ipairs({FirearmObject, GrenadeObject, MeleeObject}) do
 	end)
 
 	ns__hooktablefunction(ObjectModule, "getWeaponStat", function(Original, self, Stat, ...)
+		if IsFirearmObject and Tuning.spreadKeys[Stat] then
+			return Tuning.readSpread(Original, self, Stat, false, ...)
+		end
 		local value = Original(self, Stat, ...)
 		return Tuning.weaponStat(self, Stat, value, IsFirearmObject, IsGrenadeObject)
 	end)
@@ -1267,6 +1606,7 @@ for _,ObjectModule in ipairs({FirearmObject, GrenadeObject, MeleeObject}) do
 					self._auto, self._burst = false, 0
 					return
 				end
+				if Name == "fireRound" then return Tuning.fireRound(Original, self, ...) end
 				return Original(self, ...)
 			end)
 		end
@@ -1277,8 +1617,11 @@ for _,ObjectModule in ipairs({FirearmObject, GrenadeObject, MeleeObject}) do
 		end)
 
 		ns__hooktablefunction(ObjectModule, "getActiveAimStat", function(Original, self, Stat, ...)
+			if Tuning.spreadKeys[Stat] then
+				return Tuning.readSpread(Original, self, Stat, true, ...)
+			end
 			local value = Original(self, Stat, ...)
-			return Tuning.aimStat(Stat, value)
+			return Tuning.aimStat(Stat, value, self)
 		end)
 
 		ns__hooktablefunction(ObjectModule, "reload", function(Original, self, ...)
@@ -4202,6 +4545,7 @@ end)
 RunService.PreRender:Connect(function(DeltaTime)
 	ImDrawing.NewFrame()
 	Library:UpdateWatermark()
+	if Library.Toggled and Tuning.updatePanels then Tuning.updatePanels() end
 
 	CanSeeFrameCounter += 1
 	table.clear(CanSeeCache)

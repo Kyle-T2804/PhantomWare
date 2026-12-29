@@ -14,13 +14,26 @@ The loader requires `game:HttpGet` and `loadstring`. The timestamp helps avoid c
 
 ## Weapon controls
 
-Open **Miscellaneous → Weapon Mods** and select **•••** beside a control. The two main sliders set overall recoil and spread. Each panel has a **Reset fine tuning** button. It resets only the new controls in that panel, leaving the master slider and original toggles alone.
+Open **Miscellaneous → Weapon Mods** and select **•••** beside a control. **Reset fine tuning** affects only the current panel. **Restore all recoil** also resets the shared axes, weapon kick, camera and recoil master. **Restore all spread** resets spread and choke without changing recoil.
 
 ## Recoil and spread
 
-The sliders show how much of the original value remains. A value of **100%** keeps the original amount and **0%** removes it. The master, firing position and axis percentages multiply together. For example, with **Overall recoil** at 80%, **Aiming** at 50% and **X axis** at 50%, the X component while aiming is 20% of its original value. Setting the master to zero makes every axis zero.
+The sliders show how much remains. **100%** keeps the original amount and **0%** turns it off. Each panel previews the combined percentages for hip fire and aiming (ADS). These previews show the requested settings. They do not measure the result of a shot.
 
-X, Y and Z follow the input coordinates of the recoil spring. The game can use different conventions for rotation and translation. Unsupported input shapes retain master and hip-fire or aiming adjustments only. Spread uses the game's scalar spread and choke values.
+| Panel | What it controls |
+| --- | --- |
+| Recoil | Shared X, Y and Z factors, plus separate hip-fire and ADS amounts. |
+| Weapon kick | Additional axis factors for identifiable translation or kick inputs. |
+| Camera | Additional axis factors for identifiable camera inputs. Pitch, yaw and roll use the input's local coordinate convention. |
+| Spread | Hip-fire and ADS widths, pellet choke and variable choke. The preview lists width, choke and variable choke in that order. |
+
+The percentages multiply. At 80% overall recoil, 50% ADS and 50% shared X, the aiming X setting is 20%. With camera X at 50% too, the requested camera X setting is 10%. A zero master masks every adjustment underneath it.
+
+### Reading input status
+
+The labels summarize inputs observed for the current weapon during this session. **Waiting** means the panel has no sample yet. **Input seen** means a compatible value reached the script. **Scalar only** means the recoil callback ran without an identifiable axis value. **No input** means the script has seen recoil but no separate value for that control. The spread panel also shows which of the hip, ADS and choke inputs it observed. These indicators stay local.
+
+Independent axes require a vector, transform or a change in a recognized spring. If a weapon only supplies one number, there is no reliable way to split that number into separate camera and weapon motion. Spread can use supported width values or a local spread spring when available. The crosshair display is separate.
 
 ## Other controls
 
@@ -43,4 +56,4 @@ The new controls use the existing configuration system. Loading an older full pr
 
 The loader follows changes to this repository's [script](PhantomWare-loadstring.lua). The script loads the upstream [UI](https://github.com/codernikola/PhantomWare/blob/ecbbb1f932edf133d79d48833c11e433956d1319/src/PhantomForces/src/libs/UI.luau) and [drawing library](https://github.com/codernikola/PhantomWare/blob/ecbbb1f932edf133d79d48833c11e433956d1319/src/PhantomForces/src/libs/ImDrawing.luau) at a fixed revision. Both URLs must remain available.
 
-The wrapper and inner source compiled with Luau 0.751. Offline tests covered control registration, profile loading, resets and weapon calculations with simulated game objects. In-game behavior and the live recoil coordinate mapping remain unverified.
+The wrapper and inner source compiled with Luau 0.751. Offline tests covered the menu, saved profiles, resets, nested spread calculations and separate spring inputs with simulated objects. The new controls still need verification in the live game.
