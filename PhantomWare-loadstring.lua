@@ -1028,9 +1028,13 @@ do
 	function Tuning.spread(weapon, stat, value, fromAim)
 		local family = Tuning.spreadKeys[stat]
 		if not family or value == nil then return value end
-		local ads = fromAim or (weapon and weapon._aiming)
+		-- Most guns store no aimspread; the game derives the aiming width from
+		-- hipfirespread at fire time, so that one key follows the aim state.
+		local aiming = weapon and rawget(weapon, "_aiming")
+		local ads = fromAim or aiming
 		if stat == "aimspread" or stat == "aimchoke" then ads = true
-		elseif stat == "hipspread" or stat == "hipfirespread" or stat == "hipchoke" then ads = false end
+		elseif stat == "hipspread" or stat == "hipchoke" then ads = false
+		elseif stat == "hipfirespread" and not aiming then ads = false end
 		local result, supported = scaleWidth(value, spreadFactor(ads, family))
 		if supported then
 			record(weapon, family, typeof(value))
@@ -1094,6 +1098,134 @@ do
 	local function scaleVector(value, x, y, z)
 		if typeof(value) == "Vector2" then return Vector2.new(value.X * x, value.Y * y) end
 		return Vector3.new(value.X * x, value.Y * y, value.Z * z)
+	end
+
+	-- spring.channel is nil on both weapon springs, so identity is the only
+	-- reliable way to tell the rotation spring from the translation one.
+	local function groupForSpring(weapon, spring)
+		if type(weapon) ~= "table" or type(spring) ~= "table" then return nil end
+		if spring == rawget(weapon, "_rotationSprings") then return "Recoil" end
+		if spring == rawget(weapon, "_translationSprings") then return "Kick" end
+	end
+
+	-- Recoil vectors live on the live weapon instance at
+	-- _recoilParameters.<mode><channel>.<axis>.<index>, with the amplitude at
+	-- [1]. Every write is derived from a pristine snapshot, so repeated
+	-- applications never compound, and the snapshot is restored on swap.
+	local recoilState = setmetatable({}, {__mode = "k"})
+	local recoilWeapon
+	local paramGroups = {
+		rotation = "Recoil", translation = "Kick",
+		camerabody = "Camera", camerahead = "Camera",
+	}
+	local function paramGroup(key)
+		local lower = string.lower(key)
+		local rest
+		if string.sub(lower, 1, 3) == "hip" then
+			rest = string.sub(lower, 4)
+		elseif string.sub(lower, 1, 3) == "aim" then
+			rest = string.sub(lower, 4)
+		else
+			return
+		end
+		if string.sub(rest, -8) == "recovery" then rest = string.sub(rest, 1, -9) end
+		return paramGroups[rest]
+	end
+
+	local function snapshotParams(params)
+		local copy = {}
+		for key in next, params do
+			local channel = paramGroup(key) and rawget(params, key)
+			if type(channel) == "table" then
+				local channelCopy = {}
+				for axis, leaves in next, channel do
+					if type(leaves) == "table" and type(rawget(leaves, 1)) == "table" then
+						local axisCopy = {}
+						for index, leaf in next, leaves do
+							if type(leaf) == "table" and type(rawget(leaf, 1)) == "number" then
+								axisCopy[index] = leaf[1]
+							end
+						end
+						channelCopy[axis] = axisCopy
+					end
+				end
+				copy[key] = channelCopy
+			end
+		end
+		return copy
+	end
+
+	local function applyParams(weapon)
+		local params = rawget(weapon, "_recoilParameters")
+		if type(params) ~= "table" then return false end
+		local state = recoilState[weapon]
+		if state and next(state.original) == nil then state = nil end
+		if not state then
+			local original = snapshotParams(params)
+			if next(original) == nil then return false end
+			state = {original = original}
+			recoilState[weapon] = state
+		end
+
+		local aiming = rawget(weapon, "_aiming")
+		local master = M.WeaponMods_RecoilAdjustment * (aiming and M.WeaponMods_RecoilADS or M.WeaponMods_RecoilHip) * 0.01
+		local wrote = false
+		for key, channel in next, state.original do
+			local group, target = paramGroup(key), rawget(params, key)
+			if group and type(target) == "table" then
+				note(weapon, group, "params")
+				local x, y, z = multipliers(group)
+				for axis, leaves in next, channel do
+					local targetLeaves = rawget(target, axis)
+					if type(targetLeaves) == "table" then
+						local name = string.lower(axis)
+						local factor = (name == "x" and x or name == "y" and y or name == "z" and z or 1) * master
+						for index, amplitude in next, leaves do
+							local leaf = rawget(targetLeaves, index)
+							if type(leaf) == "table" then
+								leaf[1] = amplitude * factor
+								wrote = true
+							end
+						end
+					end
+				end
+			end
+		end
+		return wrote
+	end
+
+	local function restoreParams(weapon)
+		local state = recoilState[weapon]
+		local params = rawget(weapon, "_recoilParameters")
+		if not state or type(params) ~= "table" then return end
+		for key, channel in next, state.original do
+			local target = rawget(params, key)
+			if type(target) == "table" then
+				for axis, leaves in next, channel do
+					local targetLeaves = rawget(target, axis)
+					if type(targetLeaves) == "table" then
+						for index, amplitude in next, leaves do
+							local leaf = rawget(targetLeaves, index)
+							if type(leaf) == "table" then
+								leaf[1] = amplitude
+							end
+						end
+					end
+				end
+			end
+		end
+		recoilState[weapon] = nil
+	end
+
+	function Tuning.trackWeapon(weapon)
+		if weapon == recoilWeapon then return end
+		if recoilWeapon then pcall(restoreParams, recoilWeapon) end
+		recoilWeapon = type(weapon) == "table" and weapon or nil
+		if recoilWeapon then pcall(applyParams, recoilWeapon) end
+	end
+
+	function Tuning.refreshRecoil()
+		if recoilWeapon then pcall(applyParams, recoilWeapon) end
 	end
 
 	-- Keep the original table and metadata intact. A CFrame carries both
@@ -1227,32 +1359,43 @@ do
 
 	function Tuning.impulse(original, spring, offset, scale, ...)
 		local weapon = GetActiveWeapon()
+		local applied = false
+		if type(weapon) == "table" then
+			Tuning.trackWeapon(weapon)
+			local ok, wrote = pcall(applyParams, weapon)
+			applied = ok and wrote
+		end
 		record(weapon, "Impulse")
 		local master = M.WeaponMods_RecoilAdjustment
 		local mode = weapon and weapon._aiming and M.WeaponMods_RecoilADS or M.WeaponMods_RecoilHip
 		master = master * mode / 100
 		if master == 0 then return end
-		local group = groupFor(offset) or (type(spring) == "table" and groupFor(rawget(spring, "channel"))) or "Recoil"
+		local group = groupForSpring(weapon, spring) or groupFor(offset) or "Recoil"
 		local changed, found = axes(offset, group, weapon, 0)
 		local scaleType = typeof(scale)
 		if not found and (scaleType == "Vector3" or scaleType == "Vector2" or scaleType == "CFrame" or scaleType == "table") then
 			scale, found = axes(scale, group, weapon, 0, master / 100)
 			if found then return original(spring, offset, scale, ...) end
 		end
-		local pending = not found and capture(spring, group)
-		if pending and #pending == 0 then
-			local x, y, z = multipliers(group)
-			if x == y and y == z then
-				-- A shared value is representable even for scalar-only input.
-				master *= x
-				if master == 0 then return end
+		-- The parameter write already carries every multiplier. Only fall back
+		-- to scaling the spring state when the weapon has no recoil table.
+		local pending
+		if not applied then
+			pending = capture(spring, group)
+			if #pending == 0 then
+				local x, y, z = multipliers(group)
+				if x == y and y == z then
+					-- A shared value is representable even for scalar-only input.
+					master *= x
+					if master == 0 then return end
+				end
 			end
 		end
 		if master ~= 100 and (scale == nil or scaleType == "number" or scaleType == "Vector3" or scaleType == "Vector2") then
 			scale = (scale or 1) * (master / 100)
 		end
 		if found then return original(spring, changed, scale, ...) end
-		if #pending == 0 then return original(spring, offset, scale, ...) end
+		if not pending or #pending == 0 then return original(spring, offset, scale, ...) end
 		local results = table.pack(original(spring, offset, scale, ...))
 		applyChanges(pending, weapon)
 		return table.unpack(results, 1, results.n)
@@ -1432,7 +1575,10 @@ do
 			local function changed(value)
 				Miscellaneous[item.key] = value
 				if spec == menus.Movement_NoWeaponWeight then refreshWeight() end
-				if group then nextUpdate = 0 end
+				if group then
+					nextUpdate = 0
+					if group ~= "Spread" then Tuning.refreshRecoil() end
+				end
 			end
 			if type(item.default) == "boolean" then
 				target:AddToggle(item.key, {Text = item.label, Default = item.default, Callback = changed})
@@ -2175,7 +2321,7 @@ function ViewModelModule:RefreshPart(Model, Part)
 					if Weapon._activeAimStats then
 						for _,Stats in Weapon._activeAimStats do
 							local Sight = Stats.sightObject
-							if Part == Stats.sightpart or Part == Stats.aperturesightpart or Sight and (Part == Sight._lenspart or Sight._aperturelens and Part == Sight._aperturelens.model) then
+							if Part == Stats.sightpart or Part == Stats.aperturesightpart or Sight and (Part == Sight._lenspart or Part == Sight._aperturelens and Part == Sight._aperturelens.model) then
 								Enabled = false
 								break
 							end
@@ -4594,6 +4740,7 @@ end)
 local LastSpot = 0
 RunService.Heartbeat:Connect(function(DeltaTime)
 	RefreshCache()
+	Tuning.trackWeapon(GetActiveWeapon())
 
 	local Now = os.clock()
 	for Index = #BulletTracerModule.Active, 1, -1 do
