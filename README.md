@@ -1,6 +1,18 @@
 # PhantomWare · Weapon Mods
 
-[Current loadstring](PhantomWare-loadstring.lua) · [Original version](https://github.com/Kyle-T2804/PhantomWare/blob/273966d9251a630ffecc200fac2114267117aaa4/PhantomWare-loadstring.lua)
+[One-line loader](Loader.lua) · [Current loadstring](PhantomWare-loadstring.lua) · [Original version](https://github.com/Kyle-T2804/PhantomWare/blob/273966d9251a630ffecc200fac2114267117aaa4/PhantomWare-loadstring.lua)
+
+## Private local loader
+
+Place the current file at `PhantomWare/PhantomWare-loadstring.lua` inside the folder accessible to `readfile`. The following line loads that copy.
+
+```lua
+assert(loadstring(readfile("PhantomWare/PhantomWare-loadstring.lua")))()
+```
+
+The loader needs `readfile` and `loadstring`. It has no GitHub credentials and uses the version on disk. To update it, replace the local copy with the new file from this private repository. The two external libraries listed below still need internet access.
+
+## Weapon controls
 
 Open **Miscellaneous → Weapon Mods** and select **•••** beside a control. The two main sliders set overall recoil and spread. Each panel has a **Reset fine tuning** button. It resets only the new controls in that panel, leaving the master slider and original toggles alone.
 
